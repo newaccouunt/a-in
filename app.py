@@ -16,27 +16,6 @@ app = Flask(__name__)
 API_ID = int(os.environ.get("API_ID", 38557053))
 API_HASH = os.environ.get("API_HASH", "eae043df6ea1beec8bd9c034fd8474e2")
 SESSION_STRING = os.environ.get("SESSION_STRING", "1BVtsOHIBu3flfcHjlNfS9GGEucUl9zpxrIyEXk3vgfhSNQThv0IK9NtctYEiMgpLezDgjgfi5BH_f0AZNN-jOWN_43UaxQr8LyuMgDZDUxfijCyQTHXJP-wWrjxq8qjeoLB2kv2GbNQsJCQNfwhzrxJp2yx1fxV8ij9t2M8Gmv_NB9sk8v2YhNQ5HQ_zXqe_VyAp0QEPFyblw4pdfG9pMUFyu2MSYrHL4IC7ue4p8YQP-7WjePw5alfB5p7Zgo1btXo1DVgg0g29FWXaua48Eb-Fj49VS8IfK4hrQnR1CECQu5h3bpTZ9ggmkp1NktQsDvdTK1MzcaHA2TqcTFRCTCDbB21_NPM=")
-GROUP_ID = int(os.environ.get("GROUP_ID", -1004331274960))
-
-
-import asyncio
-import os
-import re
-import json
-import time
-import random
-import threading
-import aiohttp
-from flask import Flask, jsonify, request, render_template_string
-from telethon import TelegramClient, events
-from telethon.sessions import StringSession
-
-app = Flask(__name__)
-
-# ================= CONFIG (Render Env Variables) =================
-API_ID = int(os.environ.get("API_ID", 38557053))
-API_HASH = os.environ.get("API_HASH", "eae043df6ea1beec8bd9c034fd8474e2")
-SESSION_STRING = os.environ.get("SESSION_STRING", "1BVtsOHIBu3flfcHjlNfS9GGEucUl9zpxrIyEXk3vgfhSNQThv0IK9NtctYEiMgpLezDgjgfi5BH_f0AZNN-jOWN_43UaxQr8LyuMgDZDUxfijCyQTHXJP-wWrjxq8qjeoLB2kv2GbNQsJCQNfwhzrxJp2yx1fxV8ij9t2M8Gmv_NB9sk8v2YhNQ5HQ_zXqe_VyAp0QEPFyblw4pdfG9pMUFyu2MSYrHL4IC7ue4p8YQP-7WjePw5alfB5p7Zgo1btXo1DVgg0g29FWXaua48Eb-Fj49VS8IfK4hrQnR1CECQu5h3bpTZ9ggmkp1NktQsDvdTK1MzcaHA2TqcTFRCTCDbB21_NPM=")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "@SandhanIndiaBot")
 GROUP_ID = int(os.environ.get("GROUP_ID", -1003736621633))
 
@@ -165,13 +144,22 @@ async def fetch_bot_data(full_command, target_chat):
                 return
             if event.message.out:
                 return
+            
             text = event.message.text or ""
+            
+            # ⚠️ Processing / Status messages ignore karo
+            processing_keywords = ["Processing", "Fetching", "⏳", "Please wait", "Searching"]
+            if any(kw in text for kw in processing_keywords):
+                return
+            
+            # Sirf final result capture karo
             if "{" in text and "}" in text:
                 result_text = text
             elif "SUCCESS" in text or "Details" in text or "ᴛᴇʟᴇɢraᴍ ɪᴅ" in text:
                 result_text = text
 
-        while time.time() - start_time < 25:
+        # Max 30 seconds wait (processing + result ke liye thoda extra time)
+        while time.time() - start_time < 30:
             if result_text:
                 break
             await asyncio.sleep(1)
@@ -183,7 +171,7 @@ async def fetch_bot_data(full_command, target_chat):
             if json_match:
                 return json_match.group(0)
             return result_text
-        return "Timeout: Bot ne reply nahi diya."
+        return "Timeout: Bot ne reply nahi diya (final result nahi aaya)."
     except Exception as e:
         return f"Error: {str(e)}"
 
