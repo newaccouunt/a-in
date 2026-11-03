@@ -18,6 +18,28 @@ API_HASH = os.environ.get("API_HASH", "eae043df6ea1beec8bd9c034fd8474e2")
 SESSION_STRING = os.environ.get("SESSION_STRING", "1BVtsOHIBu3flfcHjlNfS9GGEucUl9zpxrIyEXk3vgfhSNQThv0IK9NtctYEiMgpLezDgjgfi5BH_f0AZNN-jOWN_43UaxQr8LyuMgDZDUxfijCyQTHXJP-wWrjxq8qjeoLB2kv2GbNQsJCQNfwhzrxJp2yx1fxV8ij9t2M8Gmv_NB9sk8v2YhNQ5HQ_zXqe_VyAp0QEPFyblw4pdfG9pMUFyu2MSYrHL4IC7ue4p8YQP-7WjePw5alfB5p7Zgo1btXo1DVgg0g29FWXaua48Eb-Fj49VS8IfK4hrQnR1CECQu5h3bpTZ9ggmkp1NktQsDvdTK1MzcaHA2TqcTFRCTCDbB21_NPM=")
 GROUP_ID = int(os.environ.get("GROUP_ID", -1004331274960))
 
+
+import asyncio
+import os
+import re
+import json
+import time
+import random
+import threading
+import aiohttp
+from flask import Flask, jsonify, request, render_template_string
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+
+app = Flask(__name__)
+
+# ================= CONFIG (Render Env Variables) =================
+API_ID = int(os.environ.get("API_ID", 38557053))
+API_HASH = os.environ.get("API_HASH", "eae043df6ea1beec8bd9c034fd8474e2")
+SESSION_STRING = os.environ.get("SESSION_STRING", "1BVtsOHIBu3flfcHjlNfS9GGEucUl9zpxrIyEXk3vgfhSNQThv0IK9NtctYEiMgpLezDgjgfi5BH_f0AZNN-jOWN_43UaxQr8LyuMgDZDUxfijCyQTHXJP-wWrjxq8qjeoLB2kv2GbNQsJCQNfwhzrxJp2yx1fxV8ij9t2M8Gmv_NB9sk8v2YhNQ5HQ_zXqe_VyAp0QEPFyblw4pdfG9pMUFyu2MSYrHL4IC7ue4p8YQP-7WjePw5alfB5p7Zgo1btXo1DVgg0g29FWXaua48Eb-Fj49VS8IfK4hrQnR1CECQu5h3bpTZ9ggmkp1NktQsDvdTK1MzcaHA2TqcTFRCTCDbB21_NPM=")
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "@SandhanIndiaBot")
+GROUP_ID = int(os.environ.get("GROUP_ID", -1003736621633))
+
 client = None
 telethon_loop = None
 active_proxy = None
@@ -127,24 +149,26 @@ async def fetch_and_test_proxies():
     return None
 
 # ================= TELETHON BOT LOGIC =================
-async def fetch_bot_data(full_command):
+async def fetch_bot_data(full_command, target_chat):
     try:
         if not client.is_connected():
             await client.connect()
 
-        await client.send_message(GROUP_ID, full_command)
+        await client.send_message(target_chat, full_command)
         result_text = None
         start_time = time.time()
 
-        @client.on(events.NewMessage(chats=GROUP_ID))
+        @client.on(events.NewMessage(chats=target_chat))
         async def handler(event):
             nonlocal result_text
             if result_text:
                 return
+            if event.message.out:
+                return
             text = event.message.text or ""
             if "{" in text and "}" in text:
                 result_text = text
-            elif "ᴛᴇʟᴇɢraᴍ ɪᴅ" in text or "SUCCESS" in text or "Details" in text:
+            elif "SUCCESS" in text or "Details" in text or "ᴛᴇʟᴇɢraᴍ ɪᴅ" in text:
                 result_text = text
 
         while time.time() - start_time < 25:
@@ -189,6 +213,7 @@ h2{color:#38bdf8;margin:30px 0 15px;font-size:1.4rem;border-left:4px solid #38bd
 .tag{display:inline-block;font-size:0.7rem;padding:2px 8px;border-radius:10px;background:#3730a3;color:#c7d2fe;margin-bottom:6px}
 footer{text-align:center;padding:30px 0;color:#64748b;font-size:0.85rem;border-top:1px solid #334155;margin-top:40px}
 a{color:#38bdf8;text-decoration:none}
+.note{background:#422006;border:1px solid #f59e0b;color:#fbbf24;padding:12px 16px;border-radius:8px;margin:15px 0;font-size:0.85rem}
 </style>
 </head>
 <body>
@@ -199,35 +224,39 @@ a{color:#38bdf8;text-decoration:none}
 <div class="status">● API Online</div>
 </header>
 
+<div class="note">
+💡 <b>Tip:</b> Use <code>/group&amp;command=value</code> for Group bot, or <code>/command=value</code> for default Bot.
+</div>
+
 <h2>📋 Available Endpoints</h2>
 <div class="grid" id="endpoints"></div>
 
 <footer>
-<p>Base URL: <code>https://your-app.onrender.com</code></p>
+<p>Base URL: <code id="baseurl"></code></p>
 <p style="margin-top:8px">Powered by Flask + Telethon + Python Asyncio</p>
 </footer>
 </div>
 
 <script>
+document.getElementById('baseurl').textContent = window.location.origin;
 const endpoints = [
-{tag:"Phone",title:"Number to Info",route:"/num=<phone>",example:"/num=9093614290",json:"{\\n  \\"command\\": \\"/num 9093614290\\",\\n  \\"status\\": \\"success\\",\\n  \\"data\\": {...}\\n}"},
-{tag:"Phone",title:"Phone Info",route:"/phoneinfo=<phone>",example:"/phoneinfo=9093614290",json:"{\\"command\\":\\"/phoneinfo 9093614290\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Gas",title:"HP Gas Info",route:"/hp=<phone>",example:"/hp=7074578844",json:"{\\"command\\":\\"/hp 7074578844\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Aadhaar",title:"Aadhaar to Family",route:"/family=<aadhaar>",example:"/family=672459048432",json:"{\\"command\\":\\"/family 672459048432\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Aadhaar",title:"Aadhaar Details",route:"/aadhar=<aadhaar>",example:"/aadhar=672459048432",json:"{\\"command\\":\\"/aadhar 672459048432\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Aadhaar",title:"Aadhaar to Ration",route:"/a2r=<aadhaar>",example:"/a2r=512798565716",json:"{\\"command\\":\\"/a2r 512798565716\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Ration",title:"Ration Card Info",route:"/ration=<ration>",example:"/ration=512798565716",json:"{\\"command\\":\\"/ration 512798565716\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"UPI",title:"UPI Details",route:"/upi=<upi_id>",example:"/upi=9593964430@ibl",json:"{\\"command\\":\\"/upi 9593964430@ibl\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"UPI",title:"Number to UPI",route:"/numtoupi=<phone>",example:"/numtoupi=9123672075",json:"{\\"command\\":\\"/numtoupi 9123672075\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"PAN",title:"PAN Details",route:"/pan=<pan>",example:"/pan=CFXPV5799D",json:"{\\"command\\":\\"/pan CFXPV5799D\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"PAN",title:"PAN Details 2",route:"/pan2=<pan>",example:"/pan2=BBGPP5787F",json:"{\\"command\\":\\"/pan2 BBGPP5787F\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"PAN",title:"PAN Search",route:"/pathpan=<pan>",example:"/pathpan=CFXPV5799D",json:"{\\"command\\":\\"/pathpan CFXPV5799D\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Vehicle",title:"Vehicle RC Info",route:"/rc=<rc>",example:"/rc=WB26AW3880",json:"{\\"command\\":\\"/rc WB26AW3880\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Vehicle",title:"Vehicle RC Info 2",route:"/rc2=<rc>",example:"/rc2=25BH2543H",json:"{\\"command\\":\\"/rc2 25BH2543H\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Vehicle",title:"Vehicle to Number",route:"/v2n=<rc>",example:"/v2n=MH47CD9112",json:"{\\"command\\":\\"/v2n MH47CD9112\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"Telegram",title:"Telegram Info",route:"/tg=<username>",example:"/tg=8269316828",json:"{\\"target\\":\\"@8269316828\\",\\"reply\\":\\"{...}\\"}"},
-{tag:"All-in-One",title:"All-in-One Search",route:"/all=<number>",example:"/all=9093614290",json:"{\\"command\\":\\"/all 9093614290\\",\\"status\\":\\"success\\",\\"data\\":{...}}"},
-{tag:"All-in-One",title:"All-in-One (Vehicle)",route:"/all=<rc>",example:"/all=MH47CD9112",json:"{\\"command\\":\\"/all MH47CD9112\\",\\"status\\":\\"success\\",\\"data\\":{...}}"}
+{tag:"Phone",title:"Number to Info",route:"/num=<phone>",example:"/num=9093614290"},
+{tag:"Phone",title:"Phone Info",route:"/phoneinfo=<phone>",example:"/phoneinfo=9093614290"},
+{tag:"Gas",title:"HP Gas Info",route:"/hp=<phone>",example:"/hp=7074578844"},
+{tag:"Aadhaar",title:"Aadhaar to Family",route:"/family=<aadhaar>",example:"/family=672459048432"},
+{tag:"Aadhaar",title:"Aadhaar Details",route:"/aadhar=<aadhaar>",example:"/aadhar=672459048432"},
+{tag:"Aadhaar",title:"Aadhaar to Ration",route:"/a2r=<aadhaar>",example:"/a2r=512798565716"},
+{tag:"Ration",title:"Ration Card Info",route:"/ration=<ration>",example:"/ration=512798565716"},
+{tag:"UPI",title:"UPI Details",route:"/upi=<upi_id>",example:"/upi=9593964430@ibl"},
+{tag:"UPI",title:"Number to UPI",route:"/numtoupi=<phone>",example:"/numtoupi=9123672075"},
+{tag:"PAN",title:"PAN Details",route:"/pan=<pan>",example:"/pan=CFXPV5799D"},
+{tag:"PAN",title:"PAN Details 2",route:"/pan2=<pan>",example:"/pan2=BBGPP5787F"},
+{tag:"PAN",title:"PAN Search",route:"/pathpan=<pan>",example:"/pathpan=CFXPV5799D"},
+{tag:"Vehicle",title:"Vehicle RC Info",route:"/rc=<rc>",example:"/rc=WB26AW3880"},
+{tag:"Vehicle",title:"Vehicle RC Info 2",route:"/rc2=<rc>",example:"/rc2=25BH2543H"},
+{tag:"Vehicle",title:"Vehicle to Number",route:"/v2n=<rc>",example:"/v2n=MH47CD9112"},
+{tag:"Telegram",title:"Telegram Info",route:"/tg=<username>",example:"/tg=8269316828"},
+{tag:"All-in-One",title:"All-in-One Search",route:"/all=<number>",example:"/all=9093614290"}
 ];
 
 const grid = document.getElementById('endpoints');
@@ -238,11 +267,10 @@ endpoints.forEach(e => {
     <div class="tag">${e.tag}</div>
     <h3>${e.title}</h3>
     <div class="endpoint">${e.route}</div>
-    <div class="example">${e.json.replace(/</g,'&lt;')}</div>
+    <div class="example">GET ${e.example}</div>
   `;
   card.onclick = () => {
-    const example_url = e.example;
-    navigator.clipboard.writeText(window.location.origin + example_url);
+    navigator.clipboard.writeText(window.location.origin + e.example);
     card.style.borderColor = '#10b981';
     setTimeout(()=>card.style.borderColor='', 600);
   };
@@ -264,10 +292,14 @@ def telegram_lookup(target):
         return jsonify({"error": "No username or ID provided"}), 400
     if not target.startswith('@') and not target.isdigit():
         target = '@' + target
+
     if telethon_loop is None or not telethon_loop.is_running():
         return jsonify({"error": "Telethon client not connected properly"}), 500
 
-    future = asyncio.run_coroutine_threadsafe(fetch_bot_data(target), telethon_loop)
+    target_chat = BOT_USERNAME
+    full_command = target
+
+    future = asyncio.run_coroutine_threadsafe(fetch_bot_data(full_command, target_chat), telethon_loop)
     try:
         result_text = future.result(timeout=35)
     except Exception as e:
@@ -278,18 +310,39 @@ def telegram_lookup(target):
 
     return jsonify({"target": target, "reply": result_text})
 
-@app.route('/<command>=<path:value>')
-def dynamic_command(command, value):
-    valid_commands = ['num', 'phoneinfo', 'hp', 'family', 'aadhar', 'a2r',
-                      'ration', 'upi', 'numtoupi', 'pan', 'pan2', 'pathpan',
-                      'rc', 'rc2', 'v2n', 'tg', 'all']
+
+@app.route('/<path:full_path>')
+def dynamic_command(full_path):
+    valid_commands = [
+        'num', 'phoneinfo', 'hp', 'family', 'aadhar', 'a2r',
+        'ration', 'upi', 'numtoupi', 'pan', 'pan2', 'pathpan',
+        'rc', 'rc2', 'v2n', 'tg', 'all'
+    ]
+
+    target_chat = BOT_USERNAME
+    command_path = full_path
+
+    if full_path.startswith("group&"):
+        target_chat = GROUP_ID
+        command_path = full_path.replace("group&", "", 1)
+    elif full_path.startswith("bot&"):
+        target_chat = BOT_USERNAME
+        command_path = full_path.replace("bot&", "", 1)
+
+    if "=" not in command_path:
+        return jsonify({"error": "Invalid format. Use '/command=value' or '/group&command=value'"}), 400
+
+    command, value = command_path.split("=", 1)
+
     if command not in valid_commands:
         return jsonify({"error": f"Invalid command '{command}'", "available": valid_commands}), 400
+
     if telethon_loop is None or not telethon_loop.is_running():
         return jsonify({"error": "Telethon client not connected properly"}), 500
 
     full_command = f"/{command} {value}"
-    future = asyncio.run_coroutine_threadsafe(fetch_bot_data(full_command), telethon_loop)
+
+    future = asyncio.run_coroutine_threadsafe(fetch_bot_data(full_command, target_chat), telethon_loop)
     try:
         result_data = future.result(timeout=35)
     except TimeoutError:
@@ -302,9 +355,28 @@ def dynamic_command(command, value):
 
     try:
         parsed_json = json.loads(result_data)
-        return jsonify({"command": full_command, "status": "success", "data": parsed_json})
+        return jsonify({
+            "command": full_command,
+            "target": "Group" if target_chat == GROUP_ID else "Bot",
+            "status": "success",
+            "data": parsed_json
+        })
     except:
-        return jsonify({"command": full_command, "status": "success", "data": result_data})
+        return jsonify({
+            "command": full_command,
+            "target": "Group" if target_chat == GROUP_ID else "Bot",
+            "status": "success",
+            "data": result_data
+        })
+
+
+@app.route('/health')
+def health():
+    return jsonify({
+        "status": "ok",
+        "telethon_connected": telethon_loop is not None and telethon_loop.is_running(),
+        "active_proxy": active_proxy
+    })
 
 # ================= TELETHON THREAD =================
 def start_telethon():
@@ -329,7 +401,6 @@ def start_telethon():
             connection=None,
             auto_reconnect=True
         )
-        # Patch connection to use proxy
         original_connect = client.connect
         print(f"🔗 Using proxy: {proxy_str}")
     else:
@@ -342,10 +413,11 @@ def start_telethon():
         if not telethon_loop.run_until_complete(client.is_user_authorized()):
             print("ERROR: Session invalid!")
             return
-        print("✅ Telethon Connected to Group!")
+        print("✅ Telethon Connected!")
         telethon_loop.run_forever()
     except Exception as e:
         print(f"Telethon Start Error: {e}")
+
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 5000))
