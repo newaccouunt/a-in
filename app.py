@@ -229,6 +229,7 @@ a{color:#38bdf8;text-decoration:none}
 document.getElementById('baseurl').textContent = window.location.origin;
 const endpoints = [
 {tag:"Phone",title:"Number to Info",route:"/num=<phone>",example:"/num=9093614290"},
+{tag:"Phone",title:"Number to Info V2",route:"/numberv2=<phone>",example:"/numberv2=9093614290"},
 {tag:"Phone",title:"Phone Info",route:"/phoneinfo=<phone>",example:"/phoneinfo=9093614290"},
 {tag:"Gas",title:"HP Gas Info",route:"/hp=<phone>",example:"/hp=7074578844"},
 {tag:"Aadhaar",title:"Aadhaar to Family",route:"/family=<aadhaar>",example:"/family=672459048432"},
@@ -242,8 +243,10 @@ const endpoints = [
 {tag:"PAN",title:"PAN Search",route:"/pathpan=<pan>",example:"/pathpan=CFXPV5799D"},
 {tag:"Vehicle",title:"Vehicle RC Info",route:"/rc=<rc>",example:"/rc=WB26AW3880"},
 {tag:"Vehicle",title:"Vehicle RC Info 2",route:"/rc2=<rc>",example:"/rc2=25BH2543H"},
-{tag:"Vehicle",title:"Vehicle to Number",route:"/v2n=<rc>",example:"/v2n=MH47CD9112"},
+{tag:"Vehicle",title:"Vehicle to Number 60%",route:"/v2n=<rc>",example:"/v2n=MH47CD9112"},
+{tag:"Vehicle",title:"Vehicle to Number 70%",route:"/v2nvn=<rc>",example:"/v2nvn=MH47CD9112"},
 {tag:"Telegram",title:"Telegram Info",route:"/tg=<username>",example:"/tg=8269316828"},
+{tag:"Telegram user",title:"Telegram user to Info",route:"/tgusername=<username>",example:"/tgusername=@durov"},
 {tag:"All-in-One",title:"All-in-One Search",route:"/all=<number>",example:"/all=9093614290"}
 ];
 
