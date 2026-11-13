@@ -232,6 +232,7 @@ const endpoints = [
 {tag:"Phone",title:"Number to Info V2",route:"/numberv2=<phone>",example:"/numberv2=9093614290"},
 {tag:"Phone",title:"Phone Info",route:"/phoneinfo=<phone>",example:"/phoneinfo=9093614290"},
 {tag:"Gas",title:"HP Gas Info",route:"/hp=<phone>",example:"/hp=7074578844"},
+{tag:"Gas",title:" Gas Info",route:"/gas=<phone>",example:"/gas=7074578844"},
 {tag:"Aadhaar",title:"Aadhaar to Family",route:"/family=<aadhaar>",example:"/family=672459048432"},
 {tag:"Aadhaar",title:"Aadhaar Details",route:"/aadhar=<aadhaar>",example:"/aadhar=672459048432"},
 {tag:"Aadhaar",title:"Aadhaar to Ration",route:"/a2r=<aadhaar>",example:"/a2r=512798565716"},
@@ -245,7 +246,7 @@ const endpoints = [
 {tag:"Vehicle",title:"Vehicle RC Info 2",route:"/rc2=<rc>",example:"/rc2=25BH2543H"},
 {tag:"Vehicle",title:"Vehicle to Number 60%",route:"/v2n=<rc>",example:"/v2n=MH47CD9112"},
 {tag:"Vehicle",title:"Vehicle to Number 70%",route:"/v2nvn=<rc>",example:"/v2nvn=MH47CD9112"},
-{tag:"Telegram",title:"Telegram Info",route:"/tg=<username>",example:"/tg=8269316828"},
+{tag:"Telegram",title:"Telegram Info",route:"/tgid=<username>",example:"/tgid=8269316828"},
 {tag:"Telegram user",title:"Telegram user to Info",route:"/tgusername=<username>",example:"/tgusername=@durov"},
 {tag:"All-in-One",title:"All-in-One Search",route:"/all=<number>",example:"/all=9093614290"}
 ];
@@ -305,9 +306,9 @@ def telegram_lookup(target):
 @app.route('/<path:full_path>')
 def dynamic_command(full_path):
     valid_commands = [
-        'num', 'phoneinfo', 'hp', 'family', 'aadhar', 'a2r',
+        'num', 'numberv2', 'phoneinfo', 'gas', 'hp', 'family', 'aadhar', 'a2r',
         'ration', 'upi', 'numtoupi', 'pan', 'pan2', 'pathpan',
-        'rc', 'rc2', 'v2n', 'tg', 'all'
+        'rc', 'rc2', 'v2n', 'tgid', 'v2nvn' 'tgusername',
     ]
 
     target_chat = BOT_USERNAME
