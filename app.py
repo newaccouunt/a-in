@@ -617,13 +617,17 @@ def home():
 @app.route('/<path:full>')
 def dynamic_api(full):
     if not full.startswith('key='):
-        return jsonify({"error": "Missing key. Format: /key=YOURKEY&group?command=value"}), 400
+        return jsonify({"error": "Missing key. Format: /key=YOURKEY~group?command=value"}), 400
 
     rest = full[len('key='):]
     if '?' not in rest:
         return jsonify({"error": "Missing query. Use ?command=value"}), 400
     target_part, query = rest.split('?', 1)
-    if '&' in target_part:
+
+    # Support BOTH '~' (new safe separator) and '&' (legacy)
+    if '~' in target_part:
+        key, target_alias = target_part.split('~', 1)
+    elif '&' in target_part:
         key, target_alias = target_part.split('&', 1)
     else:
         key, target_alias = target_part, ''
