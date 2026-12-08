@@ -3,11 +3,9 @@ import os
 import re
 import json
 import time
-import random
 import threading
 import uuid
 import sqlite3
-import traceback
 from datetime import datetime, timedelta
 from collections import deque
 
@@ -15,7 +13,7 @@ from flask import (Flask, jsonify, request, render_template_string,
                    redirect, session, flash)
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import GetPeerDialogsRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET", "bronx-secret-xyz-2026-change-me-please")
@@ -45,16 +43,16 @@ def db_init():
     c.execute("""CREATE TABLE IF NOT EXISTS cmd_history(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, account_id INTEGER,
         target TEXT, command TEXT, result TEXT, status TEXT)""")
-    # Migrate existing
-    try:
-        c.execute("ALTER TABLE accounts ADD COLUMN flood_until TEXT")
-    except: pass
-    try:
-        c.execute("ALTER TABLE accounts ADD COLUMN flood_count INTEGER DEFAULT 0")
-    except: pass
-    try:
-        c.execute("ALTER TABLE accounts ADD COLUMN priority INTEGER DEFAULT 1")
-    except: pass
+    c.execute("""CREATE TABLE IF NOT EXISTS hide_words(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT UNIQUE,
+        case_sensitive INTEGER DEFAULT 0, created TEXT)""")
+    for mig in [
+        "ALTER TABLE accounts ADD COLUMN flood_until TEXT",
+        "ALTER TABLE accounts ADD COLUMN flood_count INTEGER DEFAULT 0",
+        "ALTER TABLE accounts ADD COLUMN priority INTEGER DEFAULT 1",
+    ]:
+        try: c.execute(mig)
+        except: pass
     con.commit(); con.close()
 
 db_init()
@@ -83,7 +81,56 @@ def log_command(account_id, target, command, result, status):
     except: pass
 
 
-# ==================== ACCOUNT CLIENT (with anti-flood) ====================
+# ==================== HIDE WORDS ====================
+_HIDE_CACHE = {"words": [], "ts": 0}
+
+def get_hide_words():
+    """Cached hide words list. Refresh every 10s."""
+    now = time.time()
+    if now - _HIDE_CACHE["ts"] < 10:
+        return _HIDE_CACHE["words"]
+    try:
+        con = db()
+        rows = con.execute("SELECT word, case_sensitive FROM hide_words").fetchall()
+        con.close()
+        _HIDE_CACHE["words"] = [(r["word"], bool(r["case_sensitive"])) for r in rows if r["word"]]
+        _HIDE_CACHE["ts"] = now
+    except:
+        pass
+    return _HIDE_CACHE["words"]
+
+def invalidate_hide_cache():
+    _HIDE_CACHE["ts"] = 0
+
+def apply_hide_words(text):
+    """Remove hide words from text (works on string or nested dict/list)."""
+    words = get_hide_words()
+    if not words or text is None:
+        return text
+    if isinstance(text, dict):
+        return {k: apply_hide_words(v) for k, v in text.items()}
+    if isinstance(text, list):
+        return [apply_hide_words(x) for x in text]
+    if not isinstance(text, str):
+        return text
+    result = text
+    for word, cs in words:
+        if not word:
+            continue
+        if cs:
+            result = result.replace(word, "")
+        else:
+            # case-insensitive replace
+            result = re.sub(re.escape(word), "", result, flags=re.IGNORECASE)
+    # Clean up common trailing junk after removal
+    result = re.sub(r'\n{3,}', '\n\n', result)
+    result = re.sub(r'[ \t]{2,}', ' ', result)
+    lines = [l.rstrip() for l in result.split('\n')]
+    result = '\n'.join([l for l in lines if l.strip()])
+    return result.strip()
+
+
+# ==================== ACCOUNT CLIENT ====================
 class AccountClient:
     def __init__(self, account_row):
         self.id = account_row["id"]
@@ -100,9 +147,14 @@ class AccountClient:
         self.last_error = None
         self.flood_until = 0.0
         self.last_send_time = 0.0
-        self.min_gap = 1.5  # seconds between messages (safe)
-        self.recent_targets = deque(maxlen=50)
+        self.min_gap = 2.5
         self._lock = threading.Lock()
+        # load existing flood_until from DB
+        try:
+            fu = account_row["flood_until"]
+            if fu:
+                self.flood_until = datetime.fromisoformat(fu).timestamp()
+        except: pass
 
     def _update_db(self):
         try:
@@ -129,7 +181,7 @@ class AccountClient:
                         (datetime.utcfromtimestamp(self.flood_until).isoformat(), self.id))
             con.commit(); con.close()
         except: pass
-        log_event("WARN", f"[ACC {self.id}] FLOOD detected — cooling down {seconds}s")
+        log_event("WARN", f"[ACC {self.id}] FLOOD — cooling {seconds}s")
 
     def start(self):
         self.loop = asyncio.new_event_loop()
@@ -165,13 +217,19 @@ class AccountClient:
             self._update_db()
             log_event("ERROR", f"[ACC {self.id}] {self.last_error}")
 
+    def stop(self):
+        try:
+            if self.client and self.loop:
+                asyncio.run_coroutine_threadsafe(self.client.disconnect(), self.loop)
+        except: pass
+        self.ready = False
+
     def run_coro(self, coro):
         if not self.ready or self.loop is None:
             raise RuntimeError(f"Not ready (status={self.status})")
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
     def throttle_wait(self):
-        """Ensure minimum gap between sends."""
         now = time.time()
         elapsed = now - self.last_send_time
         if elapsed < self.min_gap:
@@ -180,7 +238,6 @@ class AccountClient:
 
 
 CLIENTS = {}
-
 
 def load_all_accounts():
     con = db()
@@ -191,38 +248,117 @@ def load_all_accounts():
         CLIENTS[ac.id] = ac
         threading.Thread(target=ac.start, daemon=True).start()
 
-
 def start_account_by_id(aid):
     con = db()
     row = con.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
     con.close()
     if not row: return None
-    # Kill old
     old = CLIENTS.get(aid)
-    if old and old.client and old.loop:
-        try:
-            asyncio.run_coroutine_threadsafe(old.client.disconnect(), old.loop)
-        except: pass
+    if old: old.stop()
     ac = AccountClient(row)
     CLIENTS[ac.id] = ac
     threading.Thread(target=ac.start, daemon=True).start()
     return ac
 
 
-# ==================== SEND LOGIC (robust, anti-flood) ====================
+# ==================== TARGET NORMALIZATION ====================
+def normalize_target(t):
+    t = str(t).strip()
+    if not t: return t
+    if t.lstrip('-').isdigit():
+        try: return int(t)
+        except: return t
+    return t
+
+
+def pick_targets(ac, target_alias):
+    targets = []
+    if target_alias.startswith('group'):
+        idx = 0
+        m = re.match(r'group(\d*)', target_alias)
+        if m and m.group(1): idx = int(m.group(1)) - 1
+        if ac.groups:
+            primary = ac.groups[idx] if 0 <= idx < len(ac.groups) else ac.groups[0]
+            targets.append(normalize_target(primary))
+            for g in ac.groups:
+                if g == primary: continue
+                targets.append(normalize_target(g))
+            for b in ac.bots: targets.append(b)
+    elif target_alias.startswith('bot'):
+        idx = 0
+        m = re.match(r'bot(\d*)', target_alias)
+        if m and m.group(1): idx = int(m.group(1)) - 1
+        if ac.bots:
+            primary = ac.bots[idx] if 0 <= idx < len(ac.bots) else ac.bots[0]
+            targets.append(primary)
+            for b in ac.bots:
+                if b == primary: continue
+                targets.append(b)
+            for g in ac.groups:
+                targets.append(normalize_target(g))
+    else:
+        if ac.groups: targets.append(normalize_target(ac.groups[0]))
+        targets.extend(ac.bots)
+        for g in ac.groups[1:]:
+            targets.append(normalize_target(g))
+    seen = set(); out = []
+    for t in targets:
+        k = str(t)
+        if k in seen: continue
+        seen.add(k); out.append(t)
+    return out
+
+
+# ==================== SEND LOGIC ====================
 async def _resolve_entity(ac, target):
-    """Resolve target entity safely to avoid PeerFlood from unknown peers."""
+    """Resolve numeric ID, @username, t.me link, or invite link."""
     try:
-        if isinstance(target, int) or (isinstance(target, str) and target.lstrip('-').isdigit()):
+        if isinstance(target, int) or (isinstance(target, str) and str(target).lstrip('-').isdigit()):
+            return await ac.client.get_entity(int(target))
+
+        ts = str(target).strip()
+
+        # Invite link
+        if "t.me/+" in ts or "joinchat" in ts:
+            m = re.search(r'(?:t\.me/\+|joinchat/)([A-Za-z0-9_-]+)', ts)
+            if not m:
+                raise RuntimeError(f"bad invite link: {ts}")
+            invite_hash = m.group(1)
+            # Already member?
             try:
-                return await ac.client.get_entity(int(target))
+                info = await ac.client(CheckChatInviteRequest(invite_hash))
+                if hasattr(info, 'chat') and info.chat:
+                    return info.chat
             except Exception:
                 pass
-        return await ac.client.get_entity(target)
+            try:
+                result = await ac.client(ImportChatInviteRequest(invite_hash))
+                if hasattr(result, 'chats') and result.chats:
+                    log_event("INFO", f"[ACC {ac.id}] joined invite: {invite_hash}")
+                    await asyncio.sleep(2)
+                    return result.chats[0]
+            except errors.InviteHashExpiredError:
+                raise RuntimeError("invite link expired")
+            except errors.InviteHashInvalidError:
+                raise RuntimeError("invite link invalid")
+            except errors.UserAlreadyParticipantError:
+                pass
+            except Exception as e:
+                if "already" not in str(e).lower():
+                    raise
+            # fetch dialogs and retry
+            await ac.client.get_dialogs(limit=50)
+            return await ac.client.get_entity(invite_hash)
+
+        # Public t.me/username
+        if ts.startswith("https://t.me/") or ts.startswith("t.me/"):
+            ts = ts.replace("https://t.me/", "").replace("t.me/", "").strip("/")
+        if not ts.startswith("@") and not ts.lstrip('-').isdigit():
+            ts = "@" + ts
+        return await ac.client.get_entity(ts)
     except Exception as e:
-        # Try warming: dialogs fetch
         try:
-            await ac.client.get_dialogs(limit=100)
+            await ac.client.get_dialogs(limit=50)
             if isinstance(target, int) or (isinstance(target, str) and str(target).lstrip('-').isdigit()):
                 return await ac.client.get_entity(int(target))
             return await ac.client.get_entity(target)
@@ -231,7 +367,6 @@ async def _resolve_entity(ac, target):
 
 
 async def _send_with_retry(ac, target, command, wait_sec=40, max_retries=3):
-    """Send command with PeerFlood retry & entity resolution."""
     attempt = 0
     last_err = None
     while attempt < max_retries:
@@ -240,13 +375,11 @@ async def _send_with_retry(ac, target, command, wait_sec=40, max_retries=3):
             if not ac.client.is_connected():
                 await ac.client.connect()
 
-            # Resolve entity first (prevents most PeerFlood)
             try:
                 entity = await _resolve_entity(ac, target)
             except Exception as re_:
                 return f"ERROR::resolve_failed: {re_}"
 
-            # Send
             sent = await ac.client.send_message(entity, command)
             log_event("INFO", f"[ACC {ac.id}] sent '{command[:40]}' to {target}")
 
@@ -278,28 +411,26 @@ async def _send_with_retry(ac, target, command, wait_sec=40, max_retries=3):
 
             if result_text:
                 return result_text.replace("Response:", "").strip()
-            return None  # timeout
+            return None
 
         except errors.FloodWaitError as e:
             wait = int(e.seconds) + 5
             ac._set_flood(wait)
-            log_event("WARN", f"[ACC {ac.id}] FloodWait {e.seconds}s on attempt {attempt}")
             last_err = f"FloodWait {e.seconds}s"
             if attempt >= max_retries:
-                return f"ERROR::FloodWait {e.seconds}s — account cooling down"
+                return f"ERROR::FloodWait {e.seconds}s"
             await asyncio.sleep(min(wait, 30))
 
-        except errors.PeerFloodError as e:
+        except errors.PeerFloodError:
             wait = 60 + attempt * 30
             ac._set_flood(wait)
-            log_event("WARN", f"[ACC {ac.id}] PeerFlood attempt {attempt} — cooling {wait}s")
             last_err = "PeerFloodError"
             if attempt >= max_retries:
-                return "ERROR::PeerFloodError — account rate-limited, try again in ~1 hour or add another account"
+                return "ERROR::PeerFloodError — rate-limited, rest account or add another"
             await asyncio.sleep(min(wait, 60))
 
         except (errors.UserIsBlockedError, errors.ChatWriteForbiddenError) as e:
-            return f"ERROR::{type(e).__name__}: bot blocked or no write access"
+            return f"ERROR::{type(e).__name__}: no write access"
 
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
@@ -312,7 +443,6 @@ async def _send_with_retry(ac, target, command, wait_sec=40, max_retries=3):
 
 
 def send_command(ac, target, command):
-    """Thread-safe send wrapper."""
     if ac.is_flooded():
         return f"ERROR::Account flooded, retry in {ac.flood_remaining()}s"
     with ac._lock:
@@ -336,7 +466,6 @@ def clean_result(raw):
     js = raw[start:end+1]
     try: data = json.loads(js)
     except: return js
-
     def strip(d):
         if isinstance(d, dict):
             d.pop("api_by", None)
@@ -366,59 +495,7 @@ def check_key(key):
     return row
 
 
-# ==================== TARGET RESOLUTION ====================
-def pick_targets(ac, target_alias):
-    """Returns ordered list of candidate targets (primary + fallbacks)."""
-    targets = []
-    if target_alias.startswith('group'):
-        idx = 0
-        m = re.match(r'group(\d*)', target_alias)
-        if m and m.group(1): idx = int(m.group(1)) - 1
-        if ac.groups:
-            primary = ac.groups[idx] if 0 <= idx < len(ac.groups) else ac.groups[0]
-            try: primary = int(primary)
-            except: pass
-            targets.append(primary)
-            # fallback: all other groups
-            for g in ac.groups:
-                if g == primary: continue
-                try: g2 = int(g)
-                except: g2 = g
-                targets.append(g2)
-            # then bots
-            for b in ac.bots: targets.append(b)
-    elif target_alias.startswith('bot'):
-        idx = 0
-        m = re.match(r'bot(\d*)', target_alias)
-        if m and m.group(1): idx = int(m.group(1)) - 1
-        if ac.bots:
-            primary = ac.bots[idx] if 0 <= idx < len(ac.bots) else ac.bots[0]
-            targets.append(primary)
-            for b in ac.bots:
-                if b == primary: continue
-                targets.append(b)
-            for g in ac.groups:
-                try: g2 = int(g)
-                except: g2 = g
-                targets.append(g2)
-    else:
-        if ac.groups:
-            try: targets.append(int(ac.groups[0]))
-            except: targets.append(ac.groups[0])
-        targets.extend(ac.bots)
-        for g in ac.groups[1:]:
-            try: targets.append(int(g))
-            except: targets.append(g)
-    # dedupe preserving order
-    seen = set()
-    out = []
-    for t in targets:
-        if t in seen: continue
-        seen.add(t); out.append(t)
-    return out
-
-
-# ==================== CORE: process command ====================
+# ==================== CORE ====================
 def process_command(key, target_alias, command, value):
     row = check_key(key)
     if not row:
@@ -431,7 +508,7 @@ def process_command(key, target_alias, command, value):
         return {"error": f"Account not ready: {ac.last_error or ac.status}"}, 503
     if ac.is_flooded():
         return {
-            "error": f"Account rate-limited (PeerFlood). Retry in {ac.flood_remaining()}s",
+            "error": f"Account rate-limited (flood). Retry in {ac.flood_remaining()}s",
             "retry_after": ac.flood_remaining(),
             "status": "flooded"
         }, 429
@@ -444,7 +521,7 @@ def process_command(key, target_alias, command, value):
     last_err = None
     tried = []
 
-    for tgt in targets[:4]:  # try up to 4 fallbacks
+    for tgt in targets[:4]:
         tried.append(str(tgt))
         raw = send_command(ac, tgt, full_command)
         if raw is None:
@@ -454,7 +531,6 @@ def process_command(key, target_alias, command, value):
         if raw.startswith("ERROR::"):
             last_err = raw[7:]
             log_command(ac.id, tgt, full_command, last_err, "error")
-            # PeerFlood → don't try other targets, account is globally limited
             if "PeerFlood" in last_err or "FloodWait" in last_err:
                 return {
                     "error": last_err,
@@ -462,8 +538,9 @@ def process_command(key, target_alias, command, value):
                     "status": "flooded"
                 }, 429
             continue
-        # Success
         cleaned = clean_result(raw)
+        # Apply hide words AFTER clean_result
+        cleaned = apply_hide_words(cleaned)
         log_command(ac.id, tgt, full_command, str(cleaned)[:500], "success")
         return {
             "command": full_command,
@@ -488,7 +565,7 @@ h3{color:#38bdf8;margin-top:20px}
 </style></head><body>
 <h1>🔍 OSINT API</h1>
 <div class="card">
-<h3>Slash format (recommended)</h3>
+<h3>Slash format</h3>
 <code>/key/BRX-YOURKEY/bot/num/6291228732</code>
 <code>/key/BRX-YOURKEY/group/num/6291228732</code>
 <code>/key/BRX-YOURKEY/bot1/rc/WB26AW3880</code>
@@ -525,19 +602,20 @@ ADMIN_DASH = """
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#0a0e1a;color:#e2e8f0;font-family:system-ui,sans-serif}
-.header{background:linear-gradient(90deg,#1e293b,#312e81);padding:15px 30px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #334155;position:sticky;top:0;z-index:100}
+.header{background:linear-gradient(90deg,#1e293b,#312e81);padding:15px 30px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #334155;position:sticky;top:0;z-index:100;flex-wrap:wrap;gap:10px}
 .header h1{font-size:1.3rem;background:linear-gradient(90deg,#38bdf8,#c084fc);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.header .nav a{color:#38bdf8;text-decoration:none;margin-left:20px;font-size:.9rem}
+.header .nav a{color:#38bdf8;text-decoration:none;margin-left:16px;font-size:.9rem}
 .header .nav a.logout{color:#f87171}
-.container{max-width:1300px;margin:0 auto;padding:25px}
+.container{max-width:1400px;margin:0 auto;padding:25px}
 h2{color:#38bdf8;font-size:1.15rem;margin:30px 0 12px;padding-left:10px;border-left:3px solid #38bdf8}
 .card{background:rgba(30,41,59,.6);border:1px solid #334155;border-radius:12px;padding:20px;margin-bottom:15px}
-input,textarea,select{width:100%;padding:11px;margin:5px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:7px;font-family:inherit}
+input,textarea,select{width:100%;padding:11px;margin:5px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:7px;font-family:inherit;font-size:.9rem}
 textarea{font-family:monospace;resize:vertical}
-button{padding:10px 22px;background:linear-gradient(90deg,#38bdf8,#818cf8);color:#0f172a;border:none;border-radius:7px;font-weight:600;cursor:pointer}
+button{padding:10px 22px;background:linear-gradient(90deg,#38bdf8,#818cf8);color:#0f172a;border:none;border-radius:7px;font-weight:600;cursor:pointer;font-size:.9rem}
 button.danger{background:#ef4444;color:#fff}
 button.small{padding:6px 12px;font-size:.8rem}
 button.success{background:linear-gradient(90deg,#10b981,#34d399)}
+button.warn{background:linear-gradient(90deg,#f59e0b,#fbbf24);color:#1e293b}
 table{width:100%;border-collapse:collapse;margin-top:10px}
 th,td{padding:10px;text-align:left;border-bottom:1px solid #334155;font-size:.85rem;vertical-align:top}
 th{color:#38bdf8;font-size:.75rem;text-transform:uppercase}
@@ -548,30 +626,56 @@ tr:hover{background:rgba(56,189,248,.04)}
 .badge.connecting{background:#422006;color:#fbbf24}
 .badge.pending{background:#1e293b;color:#94a3b8}
 .badge.error{background:#450a0a;color:#f87171}
+.badge.session_invalid{background:#450a0a;color:#f87171}
 .badge.flooded{background:#78350f;color:#fde68a}
-code{background:#0f172a;padding:4px 8px;border-radius:5px;font-family:monospace;font-size:.82rem;color:#6ee7b7}
+code{background:#0f172a;padding:4px 8px;border-radius:5px;font-family:monospace;font-size:.82rem;color:#6ee7b7;word-break:break-all}
 pre{background:#0f172a;padding:12px;border-radius:7px;overflow-x:auto;font-size:.8rem;color:#6ee7b7;border:1px solid #334155;white-space:pre-wrap;word-break:break-all}
-.row{display:flex;gap:10px}.row>*{flex:1}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:120px}
 .flash{background:#064e3b;color:#6ee7b7;padding:12px 18px;border-radius:8px;margin-bottom:15px;border:1px solid #10b981}
 .flash.err{background:#450a0a;color:#f87171;border-color:#ef4444}
-.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .stat{background:linear-gradient(135deg,#1e293b,#1e1b4b);border:1px solid #334155;border-radius:10px;padding:18px;text-align:center}
 .stat .num{font-size:2rem;font-weight:700;background:linear-gradient(90deg,#38bdf8,#c084fc);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
 .stat .lbl{color:#94a3b8;font-size:.8rem;margin-top:4px}
-details{margin-top:8px}summary{cursor:pointer;color:#94a3b8;font-size:.85rem}
+details{margin-top:8px}summary{cursor:pointer;color:#94a3b8;font-size:.85rem;user-select:none}
 .copy{cursor:pointer;color:#38bdf8;font-size:.75rem}
 .err{color:#f87171;font-size:.78rem}
-.green{color:#6ee7b7}.yellow{color:#fbbf24}.red{color:#f87171}
+.modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.8);z-index:1000;justify-content:center;align-items:center;padding:20px;overflow:auto}
+.modal.open{display:flex}
+.modal-box{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:25px;max-width:700px;width:100%;max-height:90vh;overflow:auto}
+.modal-box h3{color:#38bdf8;margin-bottom:15px}
+.modal-box .actions{display:flex;gap:10px;margin-top:15px}
 </style>
 <script>
 function copyText(t){navigator.clipboard.writeText(t);alert('Copied: '+t)}
 function testCmd(aid){
-  const cmd=prompt('Enter command (e.g. num 6291228732 or /num 6291228732):');
+  const cmd=prompt('Command (e.g. num 6291228732):');
   if(!cmd)return;
   const target=prompt('Target (bot/group/bot1/group1):','bot');
   if(!target)return;
   fetch('/bronx-web-panel/test_cmd/'+aid+'?target='+encodeURIComponent(target)+'&cmd='+encodeURIComponent(cmd))
     .then(r=>r.json()).then(d=>alert(JSON.stringify(d,null,2)));
+}
+function openEditAcc(id,name,api_id,api_hash,sess,bots,groups){
+  document.getElementById('ea_id').value=id;
+  document.getElementById('ea_name').value=name;
+  document.getElementById('ea_api_id').value=api_id;
+  document.getElementById('ea_api_hash').value=api_hash;
+  document.getElementById('ea_sess').value=sess;
+  document.getElementById('ea_bots').value=bots;
+  document.getElementById('ea_groups').value=groups;
+  document.getElementById('modalEditAcc').classList.add('open');
+}
+function closeModal(id){document.getElementById(id).classList.remove('open')}
+function openEditKey(id,key,acc,exp,note,max_usage,active){
+  document.getElementById('ek_id').value=id;
+  document.getElementById('ek_key').value=key;
+  document.getElementById('ek_acc').value=acc;
+  document.getElementById('ek_exp').value=exp.slice(0,16);
+  document.getElementById('ek_note').value=note||'';
+  document.getElementById('ek_max').value=max_usage;
+  document.getElementById('ek_active').checked=active==1;
+  document.getElementById('modalEditKey').classList.add('open');
 }
 </script>
 </head><body>
@@ -579,6 +683,7 @@ function testCmd(aid){
 <h1>🔍 Bronx Admin</h1>
 <div class="nav">
 <a href="/bronx-web-panel/dash">Dashboard</a>
+<a href="/bronx-web-panel/hide_words">🚫 Hide Words</a>
 <a href="/bronx-web-panel/logs">Logs</a>
 <a href="/bronx-web-panel/history">History</a>
 <a href="/health" target="_blank">Health</a>
@@ -593,8 +698,9 @@ function testCmd(aid){
 <div class="stat"><div class="num">{{stats.total_accounts}}</div><div class="lbl">Accounts</div></div>
 <div class="stat"><div class="num">{{stats.online}}</div><div class="lbl">Online</div></div>
 <div class="stat"><div class="num">{{stats.flooded}}</div><div class="lbl">Flooded</div></div>
-<div class="stat"><div class="num">{{stats.total_keys}}</div><div class="lbl">Total Keys</div></div>
+<div class="stat"><div class="num">{{stats.total_keys}}</div><div class="lbl">Keys</div></div>
 <div class="stat"><div class="num">{{stats.active_keys}}</div><div class="lbl">Active Keys</div></div>
+<div class="stat"><div class="num">{{stats.hide_words}}</div><div class="lbl">Hide Words</div></div>
 </div>
 
 <h2>➕ Add Account</h2>
@@ -606,7 +712,8 @@ function testCmd(aid){
 </div>
 <textarea name="session_string" placeholder="SESSION_STRING" rows="3" required></textarea>
 <textarea name="bots" placeholder="Bots: @SSOSINTBOT,@OtherBot" rows="2"></textarea>
-<textarea name="groups" placeholder="Groups: -1004331274960,-100xxx" rows="2"></textarea>
+<textarea name="groups" placeholder="Groups (any format, comma separated):
+-1004331274960, https://t.me/+AbCdEfGhIjK, @my_public_group" rows="3"></textarea>
 <button>Add Account</button></form></div>
 
 <h2>👥 Accounts ({{accounts|length}})</h2>
@@ -614,18 +721,16 @@ function testCmd(aid){
 <div class="card">
 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
 <div><b>#{{a.id}} — {{a.name}}</b>
-{% if a.flood_active %}<span class="badge flooded">🌊 flood {{a.flood_remaining}}s</span>
+{% if a.flood_active %}<span class="badge flooded">🌊 {{a.flood_remaining}}s</span>
 {% else %}<span class="badge {{a.status}}">{{a.status}}</span>{% endif %}
 {% if a.flood_count %}<small style="color:#f87171"> flood×{{a.flood_count}}</small>{% endif %}
 </div>
 <div style="display:flex;gap:6px;flex-wrap:wrap">
+<button class="small warn" onclick='openEditAcc({{a.id}},"{{a.name}}","{{a.api_id}}","{{a.api_hash}}","{{a.session_string}}","{{a.bots|e}}","{{a.groups|e}}")'>✏️ Edit</button>
 <button class="small success" onclick="testCmd({{a.id}})">🧪 Test</button>
-<form method="POST" action="/bronx-web-panel/restart_account/{{a.id}}" style="display:inline">
-<button class="small">🔄</button></form>
-<form method="POST" action="/bronx-web-panel/clear_flood/{{a.id}}" style="display:inline">
-<button class="small">🌊 Clear</button></form>
-<form method="POST" action="/bronx-web-panel/del_account/{{a.id}}" style="display:inline" onsubmit="return confirm('Delete?')">
-<button class="danger small">🗑</button></form>
+<form method="POST" action="/bronx-web-panel/restart_account/{{a.id}}" style="display:inline"><button class="small">🔄</button></form>
+<form method="POST" action="/bronx-web-panel/clear_flood/{{a.id}}" style="display:inline"><button class="small">🌊</button></form>
+<form method="POST" action="/bronx-web-panel/del_account/{{a.id}}" style="display:inline" onsubmit="return confirm('Delete?')"><button class="danger small">🗑</button></form>
 </div></div>
 <details><summary>Details</summary>
 <pre>Bots: {{a.bots}}
@@ -649,7 +754,7 @@ Error: {{a.last_error or 'none'}}</pre></details>
 
 <h2>🗝 Keys ({{keys|length}})</h2>
 <div class="card"><table>
-<tr><th>Key</th><th>Acc</th><th>Expires</th><th>Uses</th><th>Active</th><th></th></tr>
+<tr><th>Key</th><th>Acc</th><th>Expires</th><th>Uses</th><th>Active</th><th>Actions</th></tr>
 {% for k in keys %}
 <tr>
 <td><code class="copy" onclick="copyText('{{k.key}}')">{{k.key}}</code></td>
@@ -658,13 +763,128 @@ Error: {{a.last_error or 'none'}}</pre></details>
 <td>{{k.usage_count}}{% if k.max_usage %}/{{k.max_usage}}{% endif %}</td>
 <td>{% if k.active %}<span class="badge online">yes</span>{% else %}<span class="badge offline">no</span>{% endif %}</td>
 <td>
-<form method="POST" action="/bronx-web-panel/toggle_key/{{k.id}}" style="display:inline">
-<button class="small">{{ '⏸' if k.active else '▶' }}</button></form>
-<form method="POST" action="/bronx-web-panel/del_key/{{k.id}}" style="display:inline" onsubmit="return confirm('Delete?')">
-<button class="danger small">🗑</button></form>
+<button class="small warn" onclick='openEditKey({{k.id}},"{{k.key}}",{{k.account_id}},"{{k.expires}}","{{(k.note or "")|e}}",{{k.max_usage}},{{k.active}})'>✏️</button>
+<form method="POST" action="/bronx-web-panel/toggle_key/{{k.id}}" style="display:inline"><button class="small">{{ '⏸' if k.active else '▶' }}</button></form>
+<form method="POST" action="/bronx-web-panel/del_key/{{k.id}}" style="display:inline" onsubmit="return confirm('Delete?')"><button class="danger small">🗑</button></form>
 </td></tr>
 {% endfor %}
 </table></div>
+</div>
+
+<!-- Edit Account Modal -->
+<div class="modal" id="modalEditAcc">
+<div class="modal-box"><h3>✏️ Edit Account</h3>
+<form method="POST" action="/bronx-web-panel/edit_account" id="formEditAcc">
+<input type="hidden" name="id" id="ea_id">
+<input name="name" id="ea_name" placeholder="Name" required>
+<div class="row">
+<input name="api_id" id="ea_api_id" placeholder="API_ID" required>
+<input name="api_hash" id="ea_api_hash" placeholder="API_HASH" required>
+</div>
+<textarea name="session_string" id="ea_sess" rows="3" placeholder="SESSION_STRING" required></textarea>
+<textarea name="bots" id="ea_bots" rows="2" placeholder="Bots"></textarea>
+<textarea name="groups" id="ea_groups" rows="3" placeholder="Groups"></textarea>
+<div class="actions">
+<button type="submit">💾 Save</button>
+<button type="button" class="danger" onclick="closeModal('modalEditAcc')">Cancel</button>
+</div></form></div></div>
+
+<!-- Edit Key Modal -->
+<div class="modal" id="modalEditKey">
+<div class="modal-box"><h3>✏️ Edit Key</h3>
+<form method="POST" action="/bronx-web-panel/edit_key" id="formEditKey">
+<input type="hidden" name="id" id="ek_id">
+<input name="key" id="ek_key" placeholder="Key" required>
+<select name="account_id" id="ek_acc" required>
+{% for a in accounts %}<option value="{{a.id}}">#{{a.id}} {{a.name}}</option>{% endfor %}
+</select>
+<input name="expires" id="ek_exp" type="datetime-local" required>
+<div class="row">
+<input name="max_usage" id="ek_max" type="number" placeholder="Max uses (0=∞)">
+<input name="note" id="ek_note" placeholder="Note">
+</div>
+<label style="display:flex;align-items:center;gap:8px;margin:10px 0;color:#94a3b8;font-size:.85rem">
+<input type="checkbox" name="active" id="ek_active" value="1" style="width:auto"> Active
+</label>
+<div class="actions">
+<button type="submit">💾 Save</button>
+<button type="button" class="danger" onclick="closeModal('modalEditKey')">Cancel</button>
+</div></form></div></div>
+
+</body></html>
+"""
+
+ADMIN_HIDE_WORDS = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Hide Words</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0a0e1a;color:#e2e8f0;font-family:system-ui,sans-serif;padding:25px}
+.wrap{max-width:900px;margin:0 auto}
+h1{color:#38bdf8;margin-bottom:20px}
+h1 a{float:right;font-size:.9rem;color:#38bdf8;text-decoration:none}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;margin-bottom:20px}
+input,textarea{width:100%;padding:11px;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:7px;margin:5px 0;font-family:inherit}
+button{padding:10px 20px;background:linear-gradient(90deg,#38bdf8,#818cf8);color:#0f172a;border:none;border-radius:7px;font-weight:600;cursor:pointer}
+button.danger{background:#ef4444;color:#fff;padding:6px 12px;font-size:.8rem}
+button.small{padding:6px 12px;font-size:.8rem}
+table{width:100%;border-collapse:collapse;margin-top:12px}
+th,td{padding:10px;text-align:left;border-bottom:1px solid #334155;font-size:.88rem}
+th{color:#38bdf8;font-size:.75rem;text-transform:uppercase}
+.flash{background:#064e3b;color:#6ee7b7;padding:12px 18px;border-radius:8px;margin-bottom:15px;border:1px solid #10b981}
+.flash.err{background:#450a0a;color:#f87171;border-color:#ef4444}
+.info{background:#1e3a8a;color:#93c5fd;padding:12px 18px;border-radius:8px;margin-bottom:15px;border:1px solid #3b82f6;font-size:.85rem}
+label{display:flex;align-items:center;gap:8px;color:#94a3b8;font-size:.85rem;margin:8px 0}
+label input{width:auto}
+.badge{background:#0f172a;padding:3px 10px;border-radius:12px;font-size:.75rem;color:#94a3b8}
+</style></head><body><div class="wrap">
+<h1>🚫 Hide Words <a href="/bronx-web-panel/dash">← Back</a></h1>
+{% with msgs = get_flashed_messages(with_categories=true) %}
+{% for cat,msg in msgs %}<div class="flash {{cat}}">{{msg}}</div>{% endfor %}
+{% endwith %}
+<div class="info">💡 Har word yahan add karo — API response se automatically remove ho jayega. Example: <code>Developer</code>, <code>By</code>, <code>Source</code>, <code>@kise_ka_name</code>, <code>api_by</code>, etc.</div>
+
+<div class="card">
+<h3 style="color:#38bdf8;margin-bottom:10px">Add Hide Word</h3>
+<form method="POST" action="/bronx-web-panel/add_hide_word">
+<input name="word" placeholder="Word or phrase (e.g. Developer, @somebody, api_by)" required autofocus>
+<label><input type="checkbox" name="case_sensitive" value="1"> Case sensitive match</label>
+<button>➕ Add Word</button>
+</form>
+</div>
+
+<div class="card">
+<h3 style="color:#38bdf8;margin-bottom:10px">Active Hide Words ({{words|length}})</h3>
+{% if words %}
+<table>
+<tr><th>Word</th><th>Case Sensitive</th><th>Added</th><th>Action</th></tr>
+{% for w in words %}
+<tr>
+<td><code>{{w.word}}</code></td>
+<td>{% if w.case_sensitive %}<span class="badge">YES</span>{% else %}<span class="badge">NO</span>{% endif %}</td>
+<td>{{w.created[:19]}}</td>
+<td>
+<form method="POST" action="/bronx-web-panel/del_hide_word/{{w.id}}" style="display:inline" onsubmit="return confirm('Delete?')"><button class="danger">🗑 Delete</button></form>
+</td></tr>
+{% endfor %}
+</table>
+{% else %}
+<p style="color:#64748b;text-align:center;padding:20px">No hide words yet. Add some above.</p>
+{% endif %}
+</div>
+
+<div class="card">
+<h3 style="color:#38bdf8;margin-bottom:10px">Bulk Add (one per line)</h3>
+<form method="POST" action="/bronx-web-panel/bulk_add_hide_words">
+<textarea name="words" rows="8" placeholder="Developer
+By
+Source
+@kise_ka_name
+api_by
+Powered by
+Contact:"></textarea>
+<button>➕ Add All</button></form>
+</div>
 </div></body></html>
 """
 
@@ -700,6 +920,7 @@ th{color:#38bdf8}
 """
 
 
+# ==================== AUTH ====================
 @app.route('/bronx-web-panel', methods=['GET','POST'])
 def admin_login():
     if request.method == 'POST':
@@ -712,7 +933,13 @@ def admin_login():
         return redirect('/bronx-web-panel/dash')
     return render_template_string(ADMIN_LOGIN, err=None)
 
+@app.route('/bronx-web-panel/logout')
+def admin_logout():
+    session.clear()
+    return redirect('/bronx-web-panel')
 
+
+# ==================== DASHBOARD ====================
 @app.route('/bronx-web-panel/dash')
 def admin_dash():
     if not session.get('admin'): return redirect('/bronx-web-panel')
@@ -722,6 +949,7 @@ def admin_dash():
     total_keys = con.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
     active_keys = con.execute("SELECT COUNT(*) FROM keys WHERE active=1 AND expires > ?",
                               (datetime.utcnow().isoformat(),)).fetchone()[0]
+    hide_words_count = con.execute("SELECT COUNT(*) FROM hide_words").fetchone()[0]
     con.close()
     flooded = 0
     for a in accounts:
@@ -739,34 +967,12 @@ def admin_dash():
     stats = {"total_accounts": len(accounts),
              "online": sum(1 for a in accounts if a['status']=='online'),
              "flooded": flooded,
-             "total_keys": total_keys, "active_keys": active_keys}
+             "total_keys": total_keys, "active_keys": active_keys,
+             "hide_words": hide_words_count}
     return render_template_string(ADMIN_DASH, accounts=accounts, keys=keys, stats=stats)
 
 
-@app.route('/bronx-web-panel/logs')
-def admin_logs():
-    if not session.get('admin'): return redirect('/bronx-web-panel')
-    con = db()
-    logs = [dict(r) for r in con.execute("SELECT * FROM logs ORDER BY id DESC LIMIT 500").fetchall()]
-    con.close()
-    return render_template_string(ADMIN_LOGS, logs=logs)
-
-
-@app.route('/bronx-web-panel/history')
-def admin_history():
-    if not session.get('admin'): return redirect('/bronx-web-panel')
-    con = db()
-    history = [dict(r) for r in con.execute("SELECT * FROM cmd_history ORDER BY id DESC LIMIT 200").fetchall()]
-    con.close()
-    return render_template_string(ADMIN_HISTORY, history=history)
-
-
-@app.route('/bronx-web-panel/logout')
-def admin_logout():
-    session.clear()
-    return redirect('/bronx-web-panel')
-
-
+# ==================== ACCOUNT CRUD ====================
 @app.route('/bronx-web-panel/add_account', methods=['POST'])
 def add_account():
     if not session.get('admin'): return redirect('/bronx-web-panel')
@@ -785,6 +991,30 @@ def add_account():
         con.close()
         start_account_by_id(new_id)
         flash(f"✅ Account '{name}' added. Wait 20s, refresh.", "success")
+    except Exception as e:
+        flash(f"❌ Error: {e}", "err")
+    return redirect('/bronx-web-panel/dash')
+
+
+@app.route('/bronx-web-panel/edit_account', methods=['POST'])
+def edit_account():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    try:
+        aid = int(request.form['id'])
+        name = request.form['name'].strip()
+        api_id = request.form['api_id'].strip()
+        api_hash = request.form['api_hash'].strip()
+        sess = request.form['session_string'].strip()
+        bots = [b.strip() for b in request.form.get('bots','').split(',') if b.strip()]
+        groups = [g.strip() for g in request.form.get('groups','').split(',') if g.strip()]
+        con = db()
+        con.execute("""UPDATE accounts SET name=?, api_id=?, api_hash=?, session_string=?,
+                       bots=?, groups=?, status='pending' WHERE id=?""",
+                    (name, api_id, api_hash, sess, json.dumps(bots), json.dumps(groups), aid))
+        con.commit(); con.close()
+        # Restart with new credentials
+        start_account_by_id(aid)
+        flash(f"✅ Account #{aid} updated & restarting...", "success")
     except Exception as e:
         flash(f"❌ Error: {e}", "err")
     return redirect('/bronx-web-panel/dash')
@@ -816,11 +1046,13 @@ def del_account(aid):
     con.execute("DELETE FROM accounts WHERE id=?", (aid,))
     con.execute("DELETE FROM keys WHERE account_id=?", (aid,))
     con.commit(); con.close()
-    CLIENTS.pop(aid, None)
+    ac = CLIENTS.pop(aid, None)
+    if ac: ac.stop()
     flash(f"🗑 Account #{aid} deleted", "success")
     return redirect('/bronx-web-panel/dash')
 
 
+# ==================== KEY CRUD ====================
 @app.route('/bronx-web-panel/gen_key', methods=['POST'])
 def gen_key():
     if not session.get('admin'): return redirect('/bronx-web-panel')
@@ -838,6 +1070,32 @@ def gen_key():
                         (k, acc_id, exp, datetime.utcnow().isoformat(), note, max_usage))
         con.commit(); con.close()
         flash(f"✅ Generated {count} key(s)", "success")
+    except Exception as e:
+        flash(f"❌ Error: {e}", "err")
+    return redirect('/bronx-web-panel/dash')
+
+
+@app.route('/bronx-web-panel/edit_key', methods=['POST'])
+def edit_key():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    try:
+        kid = int(request.form['id'])
+        key = request.form['key'].strip()
+        acc_id = int(request.form['account_id'])
+        exp_raw = request.form['expires']  # from datetime-local: YYYY-MM-DDTHH:MM
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw)
+        except:
+            exp_dt = datetime.utcnow() + timedelta(days=30)
+        max_usage = int(request.form.get('max_usage') or 0)
+        note = request.form.get('note','')
+        active = 1 if request.form.get('active') == '1' else 0
+        con = db()
+        con.execute("""UPDATE keys SET key=?, account_id=?, expires=?, max_usage=?,
+                       note=?, active=? WHERE id=?""",
+                    (key, acc_id, exp_dt.isoformat(), max_usage, note, active, kid))
+        con.commit(); con.close()
+        flash(f"✅ Key #{kid} updated", "success")
     except Exception as e:
         flash(f"❌ Error: {e}", "err")
     return redirect('/bronx-web-panel/dash')
@@ -862,9 +1120,90 @@ def del_key(kid):
     return redirect('/bronx-web-panel/dash')
 
 
+# ==================== HIDE WORDS ====================
+@app.route('/bronx-web-panel/hide_words')
+def hide_words_page():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    con = db()
+    words = [dict(r) for r in con.execute("SELECT * FROM hide_words ORDER BY id DESC").fetchall()]
+    con.close()
+    return render_template_string(ADMIN_HIDE_WORDS, words=words)
+
+
+@app.route('/bronx-web-panel/add_hide_word', methods=['POST'])
+def add_hide_word():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    try:
+        word = request.form['word'].strip()
+        if not word:
+            flash("❌ Empty word", "err")
+            return redirect('/bronx-web-panel/hide_words')
+        cs = 1 if request.form.get('case_sensitive') else 0
+        con = db()
+        con.execute("INSERT OR IGNORE INTO hide_words(word,case_sensitive,created) VALUES(?,?,?)",
+                    (word, cs, datetime.utcnow().isoformat()))
+        con.commit(); con.close()
+        invalidate_hide_cache()
+        flash(f"✅ Added: {word}", "success")
+    except Exception as e:
+        flash(f"❌ Error: {e}", "err")
+    return redirect('/bronx-web-panel/hide_words')
+
+
+@app.route('/bronx-web-panel/bulk_add_hide_words', methods=['POST'])
+def bulk_add_hide_words():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    try:
+        raw = request.form.get('words','')
+        lines = [l.strip() for l in raw.split('\n') if l.strip()]
+        con = db()
+        count = 0
+        for w in lines:
+            try:
+                con.execute("INSERT OR IGNORE INTO hide_words(word,case_sensitive,created) VALUES(?,?,?)",
+                            (w, 0, datetime.utcnow().isoformat()))
+                count += 1
+            except: pass
+        con.commit(); con.close()
+        invalidate_hide_cache()
+        flash(f"✅ Added {count} word(s)", "success")
+    except Exception as e:
+        flash(f"❌ Error: {e}", "err")
+    return redirect('/bronx-web-panel/hide_words')
+
+
+@app.route('/bronx-web-panel/del_hide_word/<int:wid>', methods=['POST'])
+def del_hide_word(wid):
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    con = db(); con.execute("DELETE FROM hide_words WHERE id=?", (wid,))
+    con.commit(); con.close()
+    invalidate_hide_cache()
+    flash(f"🗑 Word deleted", "success")
+    return redirect('/bronx-web-panel/hide_words')
+
+
+# ==================== LOGS/HISTORY ====================
+@app.route('/bronx-web-panel/logs')
+def admin_logs():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    con = db()
+    logs = [dict(r) for r in con.execute("SELECT * FROM logs ORDER BY id DESC LIMIT 500").fetchall()]
+    con.close()
+    return render_template_string(ADMIN_LOGS, logs=logs)
+
+
+@app.route('/bronx-web-panel/history')
+def admin_history():
+    if not session.get('admin'): return redirect('/bronx-web-panel')
+    con = db()
+    history = [dict(r) for r in con.execute("SELECT * FROM cmd_history ORDER BY id DESC LIMIT 200").fetchall()]
+    con.close()
+    return render_template_string(ADMIN_HISTORY, history=history)
+
+
+# ==================== TEST ====================
 @app.route('/bronx-web-panel/test_cmd/<int:aid>')
 def test_cmd(aid):
-    """Direct test — bypasses key check."""
     if not session.get('admin'): return jsonify({"error":"auth"}), 401
     target = request.args.get('target','bot')
     cmd = request.args.get('cmd','')
@@ -879,28 +1218,31 @@ def test_cmd(aid):
         return jsonify({"error":"no target"}), 400
     tgt = targets[0]
     raw = send_command(ac, tgt, cmd)
+    cleaned = clean_result(raw) if raw and not raw.startswith("ERROR::") else raw
+    hidden = apply_hide_words(cleaned) if cleaned else cleaned
     return jsonify({
         "target": str(tgt),
         "command": cmd,
         "raw": raw,
+        "cleaned": cleaned,
+        "after_hide_words": hidden,
         "flooded": ac.is_flooded(),
         "flood_remaining": ac.flood_remaining()
     })
 
 
+# ==================== PUBLIC ====================
 @app.route('/')
 def home():
     return render_template_string(HOMEPAGE)
 
 
-# ==================== NEW SLASH API ====================
 @app.route('/key/<key>/<target_alias>/<command>/<path:value>')
 def api_slash(key, target_alias, command, value):
     result, code = process_command(key, target_alias, command, value)
     return jsonify(result), code
 
 
-# ==================== LEGACY API ====================
 @app.route('/<path:full>')
 def dynamic_api(full):
     if not full.startswith('key='):
@@ -937,6 +1279,7 @@ def health():
         "accounts_total": len(CLIENTS),
         "accounts_online": sum(1 for a in out if a['ready']),
         "accounts_flooded": sum(1 for a in out if a['flooded']),
+        "hide_words_count": len(get_hide_words()),
         "accounts": out
     })
 
